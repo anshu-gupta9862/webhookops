@@ -19,3 +19,8 @@ management:
     web:
       exposure:
         include: health
+
+security:
+  jwt:
+    secret: ${JWT_SECRET:bG9jYWwtZGV2ZWxvcG1lbnQtc2VjcmV0LWZvci13ZWJob29rb3BzLTIwMjY=}
+    expiration-seconds: 900
