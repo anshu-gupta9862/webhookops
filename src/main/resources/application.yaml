@@ -24,3 +24,7 @@ security:
   jwt:
     secret: ${JWT_SECRET:bG9jYWwtZGV2ZWxvcG1lbnQtc2VjcmV0LWZvci13ZWJob29rb3BzLTIwMjY=}
     expiration-seconds: 900
+
+webhookops:
+  encryption:
+    master-key: ${WEBHOOKOPS_ENCRYPTION_MASTER_KEY:5GO1rakIkNe5P13yURb+JAqtjt0sjxguLsjg9XSYHO4=}
