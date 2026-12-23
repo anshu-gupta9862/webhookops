@@ -1,5 +1,7 @@
 package com.anshu.webhookops.service;
 
+import com.anshu.webhookops.delivery.InternalSandboxReceiver;
+import com.anshu.webhookops.delivery.SsrfIpValidator;
 import com.anshu.webhookops.dto.CreateEndpointRequest;
 import com.anshu.webhookops.dto.EndpointCreatedResponse;
 import com.anshu.webhookops.dto.EndpointResponse;
@@ -18,13 +20,16 @@ import com.anshu.webhookops.security.TenantPrincipal;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -37,6 +42,8 @@ public class WebhookEndpointService {
     private final EndpointSubscriptionRepository endpointSubscriptionRepository;
     private final TenantRepository tenantRepository;
     private final SecretEncryptionService secretEncryptionService;
+    private final SsrfIpValidator ssrfIpValidator;
+    private final InternalSandboxReceiver internalSandboxReceiver;
     private final Clock clock;
     private final SecureRandom secureRandom = new SecureRandom();
 
@@ -45,12 +52,16 @@ public class WebhookEndpointService {
             EndpointSubscriptionRepository endpointSubscriptionRepository,
             TenantRepository tenantRepository,
             SecretEncryptionService secretEncryptionService,
+            SsrfIpValidator ssrfIpValidator,
+            InternalSandboxReceiver internalSandboxReceiver,
             Clock clock
     ) {
         this.webhookEndpointRepository = webhookEndpointRepository;
         this.endpointSubscriptionRepository = endpointSubscriptionRepository;
         this.tenantRepository = tenantRepository;
         this.secretEncryptionService = secretEncryptionService;
+        this.ssrfIpValidator = ssrfIpValidator;
+        this.internalSandboxReceiver = internalSandboxReceiver;
         this.clock = clock;
     }
 
@@ -218,19 +229,129 @@ public class WebhookEndpointService {
             throw new BadRequestException("Endpoint URL must not be blank");
         }
         String trimmed = rawUrl.trim();
+        URI uri;
         try {
-            URI uri = URI.create(trimmed);
-            String scheme = uri.getScheme();
-            if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))) {
-                throw new BadRequestException("Endpoint URL must use http or https");
-            }
-            if (uri.getHost() == null || uri.getHost().isBlank()) {
-                throw new BadRequestException("Endpoint URL must contain a valid host");
-            }
-            return trimmed;
+            uri = URI.create(trimmed);
         } catch (IllegalArgumentException e) {
             throw new BadRequestException("Invalid endpoint URL syntax");
         }
+
+        String scheme = uri.getScheme();
+        if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))) {
+            throw new BadRequestException("Endpoint URL must use http or https");
+        }
+        if (uri.getHost() == null || uri.getHost().isBlank()) {
+            throw new BadRequestException("Endpoint URL must contain a valid host");
+        }
+        if (uri.getUserInfo() != null) {
+            throw new BadRequestException("Endpoint URL must not contain embedded credentials");
+        }
+
+        // Allow reserved internal sandbox URLs only if they target a supported sandbox mode
+        if (internalSandboxReceiver.isSandboxUri(uri)) {
+            if (!internalSandboxReceiver.isSupportedSandboxUri(uri)) {
+                throw new BadRequestException(
+                        "Unsupported sandbox URL mode. Allowed modes: /200, /500, /429, /timeout, /flaky"
+                );
+            }
+            return trimmed;
+        }
+
+        // Defense-in-depth registration checks (connection-time DNS validation remains authoritative)
+        validateHostAtRegistration(uri.getHost());
+        return trimmed;
+    }
+
+    private void validateHostAtRegistration(String rawHost) {
+        String host = rawHost.toLowerCase(Locale.ROOT);
+        while (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        if (host.isBlank()) {
+            throw new BadRequestException("Endpoint URL must contain a valid host");
+        }
+
+        // 1. Block obvious local/internal hostnames (localhost, *.localhost, *.internal such as metadata.google.internal)
+        if ("localhost".equals(host) || host.endsWith(".localhost") || host.endsWith(".internal")) {
+            throw new BadRequestException("Endpoint URL must not target local or internal hosts");
+        }
+
+        // 2. Bracketed IPv6 literal, e.g. [::1] or [::ffff:127.0.0.1]
+        if (host.startsWith("[") && host.endsWith("]")) {
+            String literal = host.substring(1, host.length() - 1);
+            if (literal.contains("%")) {
+                throw new BadRequestException("Endpoint URL must not contain IPv6 zone identifiers");
+            }
+            try {
+                InetAddress address = InetAddress.getByName(literal);
+                if (ssrfIpValidator.isBlocked(address)) {
+                    throw new BadRequestException("Endpoint URL targets a blocked IP address");
+                }
+            } catch (UnknownHostException ex) {
+                throw new BadRequestException("Invalid IPv6 address in endpoint URL");
+            }
+            return;
+        }
+
+        // 3. Standard dotted-quad IPv4 literal (parsed directly into 4 bytes -> zero DNS lookup)
+        byte[] ipv4Bytes = tryParseDottedQuadIpv4(host);
+        if (ipv4Bytes != null) {
+            try {
+                InetAddress address = InetAddress.getByAddress(ipv4Bytes);
+                if (ssrfIpValidator.isBlocked(address)) {
+                    throw new BadRequestException("Endpoint URL targets a blocked IP address");
+                }
+            } catch (UnknownHostException ex) {
+                throw new BadRequestException("Invalid IPv4 address in endpoint URL");
+            }
+            return;
+        }
+
+        // 4. Reject obfuscated numeric IP literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)
+        if (looksLikeObfuscatedNumericIp(host)) {
+            throw new BadRequestException("Endpoint URL must not use obfuscated numeric IP addresses");
+        }
+    }
+
+    private byte[] tryParseDottedQuadIpv4(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        byte[] bytes = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            String part = parts[i];
+            if (part.isEmpty() || part.length() > 3) {
+                return null;
+            }
+            // Reject leading zeros (like "0177") so octal tricks fall through to obfuscated IP check
+            if (part.length() > 1 && part.charAt(0) == '0') {
+                return null;
+            }
+            int value = 0;
+            for (int c = 0; c < part.length(); c++) {
+                char ch = part.charAt(c);
+                if (ch < '0' || ch > '9') {
+                    return null;
+                }
+                value = value * 10 + (ch - '0');
+            }
+            if (value > 255) {
+                return null;
+            }
+            bytes[i] = (byte) value;
+        }
+        return bytes;
+    }
+
+    private boolean looksLikeObfuscatedNumericIp(String host) {
+        String[] labels = host.split("\\.", -1);
+        String lastLabel = labels[labels.length - 1];
+        if (lastLabel.isEmpty()) {
+            return true;
+        }
+        // Valid public DNS TLDs are never purely numeric or 0x-hex literals
+        return lastLabel.matches("^[0-9]+$") || lastLabel.matches("^0x[0-9a-f]+$");
     }
 
     private List<String> validateAndNormalizeEventTypes(List<String> rawEventTypes) {

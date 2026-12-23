@@ -28,3 +28,8 @@ security:
 webhookops:
   encryption:
     master-key: ${WEBHOOKOPS_ENCRYPTION_MASTER_KEY:5GO1rakIkNe5P13yURb+JAqtjt0sjxguLsjg9XSYHO4=}
+  delivery:
+    connect-timeout-ms: 3000
+    response-timeout-ms: 5000
+    max-response-body-bytes: 4096
+    sandbox-timeout-delay-ms: 50
